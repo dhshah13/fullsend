@@ -12,6 +12,10 @@ type Issue struct {
 	Key    string      `json:"key"`
 	Self   string      `json:"self"`
 	Fields IssueFields `json:"fields"`
+	// Properties holds the issue entity properties SearchIssues was asked
+	// to return, keyed by property key. A property the issue does not have
+	// is absent.
+	Properties map[string]json.RawMessage `json:"properties,omitempty"`
 }
 
 // CreatedIssue is the response from POST /rest/api/3/issue.
@@ -27,7 +31,9 @@ type IssueFields struct {
 	Description any          `json:"description"` // ADF object or string
 	Status      Status       `json:"status"`
 	Labels      []string     `json:"labels"`
+	Components  []Component  `json:"components,omitempty"`
 	Reporter    User         `json:"reporter"`
+	Assignee    User         `json:"assignee"` // zero value when unassigned (Jira returns null)
 	Created     string       `json:"created"`
 	Updated     string       `json:"updated"`
 	Comment     *CommentPage `json:"comment,omitempty"`
@@ -35,6 +41,13 @@ type IssueFields struct {
 	// Project is the issue's project. Its ID is the immutable Jira
 	// container identity for trace binding; the key is display-only.
 	Project *ProjectRef `json:"project,omitempty"`
+	// Parent is the issue's parent (an epic, or the parent of a
+	// sub-task); nil when it has none. GetIssue returns it; SearchIssues
+	// does not request it.
+	Parent *LinkedIssue `json:"parent,omitempty"`
+	// IssueLinks are the issue's typed links to other issues. GetIssue
+	// returns them; SearchIssues does not request them.
+	IssueLinks []IssueLink `json:"issuelinks,omitempty"`
 
 	// CustomFields holds the raw JSON value of every "customfield_*" key
 	// in the fields object, keyed by field ID (e.g. "customfield_10875").
@@ -79,11 +92,56 @@ func (f *IssueFields) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// LinkedIssue is the abbreviated issue Jira embeds in an issue's parent
+// and issuelinks fields.
+type LinkedIssue struct {
+	ID     string            `json:"id"`
+	Key    string            `json:"key"`
+	Fields LinkedIssueFields `json:"fields"`
+}
+
+// LinkedIssueFields holds the fields Jira embeds for a linked issue.
+type LinkedIssueFields struct {
+	Summary string `json:"summary"`
+}
+
+// IssueLink is one typed link on an issue. Exactly one of InwardIssue
+// and OutwardIssue is set: OutwardIssue when this issue relates to it
+// with Type.Outward (e.g. "blocks"), InwardIssue when it relates to this
+// issue that way, so this issue is described by Type.Inward (e.g. "is
+// blocked by").
+type IssueLink struct {
+	ID           string        `json:"id"`
+	Type         IssueLinkType `json:"type"`
+	InwardIssue  *LinkedIssue  `json:"inwardIssue,omitempty"`
+	OutwardIssue *LinkedIssue  `json:"outwardIssue,omitempty"`
+}
+
+// IssueLinkType is the type of an issue link, e.g. Name "Blocks" with
+// Outward "blocks" and Inward "is blocked by".
+type IssueLinkType struct {
+	Name    string `json:"name"`
+	Inward  string `json:"inward"`
+	Outward string `json:"outward"`
+}
+
+// Component is a component defined in a Jira project. An issue's
+// components field holds references to the components of its project.
+type Component struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+}
+
 // IssueType represents the type of a Jira issue (e.g. Bug, Story, Task).
 type IssueType struct {
 	ID      string `json:"id"`
 	Name    string `json:"name"`
 	Subtask bool   `json:"subtask"`
+	// HierarchyLevel is the type's level in the issue hierarchy: -1 for a
+	// sub-task, 0 for standard work, 1 for an epic, and higher for levels
+	// above epics. Nil when Jira did not report it.
+	HierarchyLevel *int `json:"hierarchyLevel,omitempty"`
 }
 
 // Status represents the status of a Jira issue.

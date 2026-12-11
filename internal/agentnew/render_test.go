@@ -87,6 +87,47 @@ func TestGeneratedHarnessLoads(t *testing.T) {
 	}
 }
 
+// TestGeneratedHarnessLoadsWithValidationLoop extends TestGeneratedHarnessLoads
+// to the --validation-loop scaffold: the generated tree must load through the
+// same loader dispatch uses. During the migration window the scaffold emits
+// both the top-level preflight_check and the deprecated nested
+// validation_loop.preflight_check, so lint must report exactly one
+// diagnostic: the nested-field deprecation warning.
+func TestGeneratedHarnessLoadsWithValidationLoop(t *testing.T) {
+	dir := t.TempDir()
+	opts := testOptions("lint-docs", "triage")
+	opts.ValidationLoop = true
+	if err := opts.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	files, err := Render(opts)
+	if err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+	writeTree(t, dir, files)
+
+	h, err := harness.Load(filepath.Join(dir, "harness", "lint-docs.yaml"))
+	if err != nil {
+		t.Fatalf("generated harness does not load: %v", err)
+	}
+	if err := h.ResolveRelativeTo(dir); err != nil {
+		t.Fatalf("ResolveRelativeTo: %v", err)
+	}
+	if err := h.ValidateFilesExist(); err != nil {
+		t.Fatalf("ValidateFilesExist: %v", err)
+	}
+	diags := h.Lint()
+	if len(diags) != 1 || diags[0].Severity != harness.SeverityWarning || diags[0].Field != "validation_loop.preflight_check" {
+		t.Errorf("generated harness must produce exactly the nested-field deprecation warning, got: %v", diags)
+	}
+	if h.PreflightCheck == "" {
+		t.Error("generated harness must set the top-level preflight_check")
+	}
+	if h.ValidationLoop == nil || h.ValidationLoop.PreflightCheck == "" {
+		t.Error("generated harness must keep the nested validation_loop.preflight_check during the migration window")
+	}
+}
+
 func TestGeneratedHarnessMakesGCPCredentialMountOptional(t *testing.T) {
 	files, err := Render(testOptions("lint-docs", "triage"))
 	if err != nil {
@@ -229,6 +270,50 @@ func TestValidationLoopIsOptional(t *testing.T) {
 	}
 	if !hasPath(on, "scripts/validate-output-schema.sh") {
 		t.Error("--validation-loop must write the validator script")
+	}
+}
+
+// TestCheckOutputIsCalledByAbsolutePath is the #9943 pin: codex and OpenCode
+// runs do not have /sandbox/workspace/bin on PATH, so the generated agent
+// must call fullsend-check-output by absolute path in both the instruction
+// and the Bash allowlist, on every runtime, and mention it not at all
+// without --validation-loop.
+func TestCheckOutputIsCalledByAbsolutePath(t *testing.T) {
+	const abs = "/sandbox/workspace/bin/fullsend-check-output"
+	for _, tc := range []struct {
+		name string
+		opts func() Options
+	}{
+		{"claude", func() Options { return testOptions("lint-docs", "triage") }},
+		{"codex", func() Options { return testCodexOptions("lint-docs", "triage") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := tc.opts()
+			opts.ValidationLoop = true
+			files, err := Render(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			md := string(fileByPath(t, files, "agents/lint-docs.md").Data)
+			if !strings.Contains(md, "Bash(gh,jq,"+abs+")") {
+				t.Errorf("Bash allowlist must list %s:\n%s", abs, md)
+			}
+			if !strings.Contains(md, "run `"+abs+" \"$FULLSEND_OUTPUT_DIR/agent-result.json\"`") {
+				t.Errorf("instruction must call %s by absolute path:\n%s", abs, md)
+			}
+			if n, m := strings.Count(md, "fullsend-check-output"), strings.Count(md, abs); n != m {
+				t.Errorf("found %d mentions of fullsend-check-output but only %d by absolute path:\n%s", n, m, md)
+			}
+
+			opts.ValidationLoop = false
+			files, err = Render(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if md := string(fileByPath(t, files, "agents/lint-docs.md").Data); strings.Contains(md, "fullsend-check-output") {
+				t.Errorf("fullsend-check-output must not appear without --validation-loop:\n%s", md)
+			}
+		})
 	}
 }
 
@@ -581,8 +666,8 @@ func TestRoleImageReachesTheHarness(t *testing.T) {
 		// readonly_repo must survive into the emitted YAML, not only sit on
 		// the Role struct: a generated review harness that ships writable
 		// lets the reviewer modify the code it reviews.
-		if h.ReadonlyRepo != role.ReadonlyRepo || h.ReadonlyRepo != (name == "review") {
-			t.Errorf("role %q: readonly_repo = %v, want %v", name, h.ReadonlyRepo, name == "review")
+		if h.RepoReadonly() != role.ReadonlyRepo || h.RepoReadonly() != (name == "review") {
+			t.Errorf("role %q: readonly_repo = %v, want %v", name, h.RepoReadonly(), name == "review")
 		}
 		seen[role.Image] = true
 	}

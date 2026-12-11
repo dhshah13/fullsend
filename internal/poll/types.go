@@ -27,6 +27,13 @@ type Options struct {
 	// through the pipelines API (source "api"). It requires the typed
 	// pipeline-input contract. Empty keeps the Poller API route.
 	ChildDispatchJobToken string
+	// FixBotIterationCap is the bot-triggered fix iteration cap the poller
+	// checks before dispatching a bot-triggered fix pipeline (see
+	// fixBotCapReached). 0 uses DefaultFixBotIterationCap, the fix
+	// harness's ITERATION_CAP default; a negative value disables the
+	// pre-dispatch check, leaving the in-job pre-fix check as the only
+	// guard.
+	FixBotIterationCap int
 }
 
 // RoutableEvent is an intermediate representation of a detected change,
@@ -68,10 +75,14 @@ type RoutableEvent struct {
 	TargetBranch    string
 	MRAuthorID      int
 	MRAuthorLogin   string
+	MRAssigneeIDs   []int // from the same MR object as MRAuthorID (MR events only)
 	MergedByLogin   string
-	// HeadSHA is the MR head commit a push moved the source branch to
-	// (Type=="mr_event" with Action=="synchronized" only). It keys the
-	// event, so a head that was already dispatched is never re-run.
+	// HeadSHA is the MR head commit the event is about. For a
+	// synchronized event (Type=="mr_event" with Action=="synchronized")
+	// it is the head the push moved the source branch to, read from the
+	// diff version, and it keys the event, so a head that was already
+	// dispatched is never re-run. Other MR events carry the MR's current
+	// sha as read with the MR; it does not affect their keys.
 	HeadSHA string
 }
 

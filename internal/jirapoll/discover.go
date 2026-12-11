@@ -105,7 +105,9 @@ func (p *Poller) detectChanges(ctx context.Context, issue jira.Issue, lastCheck 
 					IssueURL:  issueURL,
 					UpdatedAt: createdAt,
 					Labels:    issue.Fields.Labels,
+					IssueType: issue.Fields.IssueType,
 					Reporter:  issue.Fields.Reporter,
+					Assignee:  issue.Fields.Assignee,
 				})
 			}
 		}
@@ -178,10 +180,12 @@ func (p *Poller) detectChanges(ctx context.Context, issue jira.Issue, lastCheck 
 			UpdatedAt:     activityAt,
 			CommentEdited: edited,
 			Labels:        issue.Fields.Labels,
+			IssueType:     issue.Fields.IssueType,
 			CommentID:     comment.ID,
 			CommentBody:   extractPlainText(comment.Body),
 			CommentAuthor: author,
 			Reporter:      issue.Fields.Reporter,
+			Assignee:      issue.Fields.Assignee,
 		})
 	}
 
@@ -222,6 +226,15 @@ func (p *Poller) detectChanges(ctx context.Context, issue jira.Issue, lastCheck 
 		}
 	}
 
+	// The checkpoint also reaches the issue's own updated value from the
+	// search row (ADR 0160, Decision item 3). Jira stamps updated a
+	// little after the newest entry; without this an issue whose updated
+	// is after every entry would pass the activity filter every cycle.
+	// The safety-margin cap below still applies.
+	if updated, err := parseJiraTimestamp(issue.Fields.Updated); err == nil && updated.After(maxSeen) {
+		maxSeen = updated
+	}
+
 	if safeCeiling := fetchStart.Add(-changeDetectionSafetyMargin); maxSeen.After(safeCeiling) {
 		maxSeen = safeCeiling
 	}
@@ -242,8 +255,10 @@ func (p *Poller) mapChangelogItem(ctx context.Context, item jira.ChangeItem, iss
 		IssueURL:     issueURL,
 		UpdatedAt:    createdAt,
 		Labels:       issue.Fields.Labels,
+		IssueType:    issue.Fields.IssueType,
 		ChangeAuthor: entry.Author,
 		Reporter:     issue.Fields.Reporter,
+		Assignee:     issue.Fields.Assignee,
 	}
 
 	switch item.Field {

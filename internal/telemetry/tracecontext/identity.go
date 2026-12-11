@@ -22,8 +22,9 @@ import (
 )
 
 // EntityKind distinguishes the entity kinds that can share a forge
-// container. GitLab issue and merge-request database IDs come from
-// independent spaces, so the kind is part of every identity.
+// container. GitLab issue and merge-request database IDs, and GitHub
+// issue and Discussion database IDs, come from independent spaces, so the
+// kind is part of every identity.
 type EntityKind byte
 
 const (
@@ -32,11 +33,15 @@ const (
 	// KindChangeProposal is a GitHub pull request or a GitLab merge
 	// request. Jira has no change-proposal entity in this contract.
 	KindChangeProposal EntityKind = 0x02
+	// KindConversation is a GitHub Discussion. GitLab and Jira have no
+	// conversation entity in this contract. The package cannot tell
+	// forges apart, so callers must not construct this kind for them.
+	KindConversation EntityKind = 0x03
 )
 
 // Valid reports whether k is a defined entity kind.
 func (k EntityKind) Valid() bool {
-	return k == KindWorkItem || k == KindChangeProposal
+	return k == KindWorkItem || k == KindChangeProposal || k == KindConversation
 }
 
 // Identity is the immutable binding of a forge entity (ADR 0154, D01):
@@ -131,10 +136,11 @@ func nonzeroFallback(fb Fallback) Fallback {
 // and https are accepted. Ports lose leading zeros (an all-zero port stays
 // :0) and must fit 16 bits; empty and default ports are then removed.
 // Trailing DNS root dots are stripped, hosts must be ASCII (punycode for
-// IDNs), and IPv6 hosts take their RFC 5952 form without a zone
-// identifier. Path segments and escape spelling are preserved so distinct
-// deployments cannot alias; a path mixing percent-escapes with characters
-// that still need escaping rejects. All identity and envelope construction
+// IDNs), and IPv6 hosts take their RFC 5952 section 4 form, with
+// IPv4-mapped addresses in mixed notation, and no zone identifier. Path
+// segments and escape spelling are preserved so distinct deployments
+// cannot alias; a path mixing percent-escapes with characters that still
+// need escaping rejects. All identity and envelope construction
 // must use the normalized form so independent launches converge.
 func NormalizeInstance(raw string) (string, error) {
 	if !utf8.ValidString(raw) {
@@ -182,7 +188,8 @@ func NormalizeInstance(raw string) (string, error) {
 	if host == "" {
 		return "", errors.New("tracecontext: instance URL needs a host")
 	}
-	// One IPv6 address has one spelling: use its RFC 5952 form.
+	// One IPv6 address has one spelling: use its RFC 5952 section 4 form,
+	// with IPv4-mapped addresses in mixed notation.
 	if addr, err := netip.ParseAddr(u.Hostname()); err == nil && addr.Is6() {
 		host = "[" + addr.String() + "]"
 	}

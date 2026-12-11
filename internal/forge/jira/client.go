@@ -10,16 +10,17 @@ import (
 	"io"
 	"log"
 	"math"
-	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
+	"github.com/fullsend-ai/fullsend/internal/randutil"
 )
 
 // LiveClient is an HTTP client for the Jira Cloud REST API v3.
@@ -28,6 +29,12 @@ type LiveClient struct {
 	baseURL    string
 	email      string // for Basic auth (Cloud)
 	token      string
+
+	// oauth, when set, supplies Bearer access tokens from a service
+	// account's OAuth 2.0 client credentials instead of token (see
+	// NewScoped). oauthTokenURL overrides its token endpoint.
+	oauth         *oauthTokenSource
+	oauthTokenURL string
 
 	// gatewayURL, when set, routes REST requests through the Atlassian
 	// API gateway (see WithAPIGateway) instead of the site URL.
@@ -94,11 +101,12 @@ func ValidateBaseURL(rawURL string) error {
 	// Credentials in the URL (https://user:token@host) would be stored
 	// verbatim, propagated into the issue browse URL that lands in every
 	// dispatched NormalizedEvent (and the Actions UI via the guide's
-	// script), and echoed into the error below. Require them via
-	// JIRA_USER_EMAIL/JIRA_TOKEN instead. u.Redacted() masks any password
-	// in error text.
+	// script), and echoed into the error below. Require them via the
+	// FULLSEND_JIRA_* credential variables instead. u.Redacted() masks any
+	// password in error text.
 	if u.User != nil {
-		return fmt.Errorf("base URL %q must not embed credentials; use JIRA_USER_EMAIL and JIRA_TOKEN", u.Redacted())
+		return fmt.Errorf("base URL %q must not embed credentials; use %s and %s, or %s and %s", u.Redacted(),
+			TokenEnvVar, EmailEnvVar, ClientIDEnvVar, ClientSecretEnvVar)
 	}
 	if u.Scheme == "https" {
 		return nil
@@ -133,11 +141,32 @@ func checkRedirect(req *http.Request, via []*http.Request) error {
 	return nil
 }
 
-// New creates a new Jira client with the given API token.
+// New creates a new Jira client with the given API token. NewScoped also
+// uses it for OAuth 2.0 client credentials, which take the place of the
+// token.
 func New(token string, opts ...Option) (*LiveClient, error) {
-	if token == "" {
+	c := newLiveClient(token, opts)
+	if c.oauth == nil && token == "" {
 		return nil, fmt.Errorf("jira: token must not be empty")
 	}
+	if c.oauth != nil {
+		c.oauth.tokenURL = DefaultOAuthTokenURL
+		if c.oauthTokenURL != "" {
+			c.oauth.tokenURL = c.oauthTokenURL
+		}
+		if err := ValidateBaseURL(c.oauth.tokenURL); err != nil {
+			return nil, fmt.Errorf("jira: OAuth token URL: %w", err)
+		}
+	}
+	if err := c.validateEndpoints(); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+// newLiveClient returns a client with the default HTTP client and opts
+// applied, without validating it.
+func newLiveClient(token string, opts []Option) *LiveClient {
 	c := &LiveClient{
 		httpClient: &http.Client{
 			Timeout:       30 * time.Second,
@@ -149,18 +178,24 @@ func New(token string, opts ...Option) (*LiveClient, error) {
 	for _, o := range opts {
 		o(c)
 	}
+	return c
+}
+
+// validateEndpoints checks that the site URL is set and that the site and
+// API gateway URLs pass ValidateBaseURL.
+func (c *LiveClient) validateEndpoints() error {
 	if c.baseURL == "" {
-		return nil, fmt.Errorf("jira: base URL must be set via WithBaseURL")
+		return fmt.Errorf("jira: base URL must be set via WithBaseURL")
 	}
 	if err := ValidateBaseURL(c.baseURL); err != nil {
-		return nil, err
+		return err
 	}
 	if c.gatewayURL != "" {
 		if err := ValidateBaseURL(c.gatewayURL); err != nil {
-			return nil, fmt.Errorf("jira: API gateway URL: %w", err)
+			return fmt.Errorf("jira: API gateway URL: %w", err)
 		}
 	}
-	return c, nil
+	return nil
 }
 
 // APIError represents an error response from the Jira API.
@@ -205,11 +240,21 @@ func (c *LiveClient) apiURL(ctx context.Context, path string) (string, error) {
 	if c.gatewayURL == "" {
 		return c.baseURL + "/rest/api/3" + path, nil
 	}
+	base, err := c.gatewaySiteURL(ctx)
+	if err != nil {
+		return "", err
+	}
+	return base + "/rest/api/3" + path, nil
+}
+
+// gatewaySiteURL returns the per-site gateway base
+// {gatewayURL}/ex/jira/{cloudId}, discovering the cloud ID on first use.
+func (c *LiveClient) gatewaySiteURL(ctx context.Context) (string, error) {
 	cloudID, err := c.resolveCloudID(ctx)
 	if err != nil {
 		return "", err
 	}
-	return c.gatewayURL + "/ex/jira/" + cloudID + "/rest/api/3" + path, nil
+	return c.gatewayURL + "/ex/jira/" + cloudID, nil
 }
 
 // maxTenantInfoBytes bounds the tenant_info response body.
@@ -276,6 +321,22 @@ func (c *LiveClient) fetchCloudID(ctx context.Context) (string, error) {
 	return info.CloudID, nil
 }
 
+// authorize sets the request's Authorization header and returns the OAuth
+// access token it used ("" with a token). stale is an access token the API
+// just rejected: it is replaced rather than reused.
+func (c *LiveClient) authorize(ctx context.Context, req *http.Request, stale string) (string, error) {
+	if c.oauth == nil {
+		c.setAuth(req)
+		return "", nil
+	}
+	tok, err := c.oauth.token(ctx, c.httpClient, stale)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	return tok, nil
+}
+
 func (c *LiveClient) setAuth(req *http.Request) {
 	if c.email != "" {
 		cred := base64.StdEncoding.EncodeToString([]byte(c.email + ":" + c.token))
@@ -301,6 +362,11 @@ func (c *LiveClient) do(ctx context.Context, method, path string, body io.Reader
 		}
 	}
 
+	// stale is an OAuth access token the API rejected with 401 on this
+	// call. The request is retried once with a freshly requested token:
+	// a 401 means the request was not processed, so the retry is safe
+	// for any method.
+	var stale string
 	for attempt := range maxRetries {
 		var reqBody io.Reader
 		if bodyBytes != nil {
@@ -312,7 +378,10 @@ func (c *LiveClient) do(ctx context.Context, method, path string, body io.Reader
 			return fmt.Errorf("create request: %w", err)
 		}
 
-		c.setAuth(req)
+		usedToken, err := c.authorize(ctx, req, stale)
+		if err != nil {
+			return err
+		}
 		req.Header.Set("Accept", "application/json")
 		if bodyBytes != nil {
 			req.Header.Set("Content-Type", "application/json")
@@ -330,6 +399,12 @@ func (c *LiveClient) do(ctx context.Context, method, path string, body io.Reader
 				continue
 			}
 			return fmt.Errorf("http %s %s: %w", method, path, err)
+		}
+
+		if resp.StatusCode == http.StatusUnauthorized && usedToken != "" && stale == "" && attempt < maxRetries-1 {
+			_ = resp.Body.Close()
+			stale = usedToken
+			continue
 		}
 
 		if isRetryable(resp, method, path) {
@@ -436,7 +511,7 @@ func retryDelay(resp *http.Response, attempt int) time.Duration {
 	}
 	base := time.Duration(math.Pow(2, float64(attempt))) * time.Second
 	half := base / 2
-	return half + time.Duration(rand.Int64N(int64(half)+1))
+	return half + time.Duration(randutil.Int64N(int64(half)+1))
 }
 
 // ---------------------------------------------------------------------------
@@ -449,20 +524,30 @@ type searchRequest struct {
 	MaxResults    int      `json:"maxResults"`
 	Fields        []string `json:"fields"`
 	NextPageToken string   `json:"nextPageToken,omitempty"`
+	Properties    []string `json:"properties,omitempty"`
 }
 
-// searchFields lists the issue fields the poller actually consumes.
-// Requesting them explicitly (rather than "*all") bounds search payloads:
+// searchFields lists the issue fields SearchIssues requests. The poller
+// reads "created", "labels", "reporter", "assignee", and "issuetype"
+// (for normalized state.issue_type metadata). "project"
+// carries the immutable project database ID, the Jira container identity
+// for trace binding (ADR 0154), so search results hold the same identity
+// as issue reads; GetIssue fetches it through its own request.
+// Requesting fields explicitly (rather than "*all") bounds search payloads:
 // with "*all", 50 issues per page each carrying full ADF descriptions,
 // embedded first comment pages, attachments, and every custom field can
 // plausibly exceed the client's 10MB decode cap — and since a failed
 // search aborts the whole cycle with the same data returning every time,
 // that failure mode would wedge the poller for the entire project.
-var searchFields = []string{"summary", "status", "labels", "reporter", "created", "updated", "project"}
+var searchFields = []string{"summary", "status", "labels", "reporter", "assignee", "created", "updated", "project", "issuetype"}
 
 // maxSearchPages limits pagination to prevent unbounded memory growth
 // from overly broad JQL queries.
 const maxSearchPages = 200
+
+// ErrSearchTruncated is returned by SearchIssues, together with the issues
+// it read, when the search still had results after maxSearchPages pages.
+var ErrSearchTruncated = errors.New("search stopped at the page limit with results remaining")
 
 // SearchIssues executes a JQL search and returns up to limit matching
 // issues, using the POST /rest/api/3/search/jql endpoint with cursor-based
@@ -471,15 +556,25 @@ const maxSearchPages = 200
 // bounds API cost rather than fetching everything and truncating
 // afterward. A limit <= 0 fetches all matching issues, capped at
 // maxSearchPages pages (10,000 issues at 50 per page) to prevent unbounded
-// memory growth.
+// memory growth. A search cut short by that cap returns the issues read so
+// far with ErrSearchTruncated, so the caller can tell a cut from a complete
+// result.
+//
+// properties names issue entity properties to return with each issue in
+// Issue.Properties (Jira returns at most five), so a caller that needs one
+// property per issue does not read it with a call per issue.
 //
 // This endpoint is eventually consistent: Atlassian documents that recent
 // updates might not be immediately visible in results. For the poller that
-// only means an issue can appear (or re-sort under ORDER BY updated) a
-// cycle late — per-issue checkpoints come from the strongly-consistent
-// direct comment/changelog GETs, never from search results, so no events
-// are lost. Do not "fix" ordering assumptions by trusting search freshness.
-func (c *LiveClient) SearchIssues(ctx context.Context, jql string, limit int) ([]Issue, error) {
+// means an issue can appear, re-sort under ORDER BY updated, or show a
+// stale updated value a cycle late. The poller skips an issue whose row's
+// updated is not after its checkpoint (ADR 0160), so a stale row only
+// delays the issue to a later cycle. A look raises the checkpoint to the
+// row's updated value only after the direct comment/changelog GETs, and
+// relies on them being at least as fresh as the row; if they lag it, an
+// entry can be skipped. Do not "fix" ordering assumptions by trusting
+// search freshness.
+func (c *LiveClient) SearchIssues(ctx context.Context, jql string, limit int, properties ...string) ([]Issue, error) {
 	var all []Issue
 	var nextPageToken string
 	for page := 0; page < maxSearchPages; page++ {
@@ -492,6 +587,7 @@ func (c *LiveClient) SearchIssues(ctx context.Context, jql string, limit int) ([
 			MaxResults:    50,
 			Fields:        searchFields,
 			NextPageToken: nextPageToken,
+			Properties:    properties,
 		}
 		bodyJSON, err := json.Marshal(body)
 		if err != nil {
@@ -503,15 +599,67 @@ func (c *LiveClient) SearchIssues(ctx context.Context, jql string, limit int) ([
 		}
 		all = append(all, result.Issues...)
 		if limit > 0 && len(all) >= limit {
-			all = all[:limit]
-			break
+			return all[:limit], nil
 		}
 		if result.IsLast || len(result.Issues) == 0 || result.NextPageToken == "" {
-			break
+			return all, nil
 		}
 		nextPageToken = result.NextPageToken
 	}
-	return all, nil
+	return all, ErrSearchTruncated
+}
+
+// boundedSearchPageSize is the page size SearchIssuesBounded requests.
+const boundedSearchPageSize = 100
+
+// SearchIssuesBounded runs a JQL search requesting only fields and reads at
+// most maxResults issues, following the nextPageToken cursor. complete is
+// true only when Jira reported the last page (isLast) within that bound,
+// so a caller can tell an exhausted search from one cut short: reaching
+// maxResults with results possibly remaining, or the maxSearchPages
+// safety cap, returns the issues read with complete false. A response
+// that reports more results without a nextPageToken cannot be continued
+// and is an error, never an empty or complete result. maxResults must be
+// positive.
+//
+// Like SearchIssues, this endpoint is eventually consistent: an issue
+// created moments ago may be missing from the results.
+func (c *LiveClient) SearchIssuesBounded(ctx context.Context, jql string, fields []string, maxResults int) (issues []Issue, complete bool, err error) {
+	if maxResults <= 0 {
+		return nil, false, fmt.Errorf("search issues: maxResults must be positive, got %d", maxResults)
+	}
+	var all []Issue
+	var nextPageToken string
+	for page := range maxSearchPages {
+		bodyJSON, err := json.Marshal(searchRequest{
+			JQL:           jql,
+			MaxResults:    min(boundedSearchPageSize, maxResults-len(all)),
+			Fields:        fields,
+			NextPageToken: nextPageToken,
+		})
+		if err != nil {
+			return nil, false, fmt.Errorf("marshal search request: %w", err)
+		}
+		var result SearchResult
+		if err := c.do(ctx, http.MethodPost, "/search/jql", bytes.NewReader(bodyJSON), &result); err != nil {
+			return nil, false, fmt.Errorf("search issues (page %d): %w", page+1, err)
+		}
+		all = append(all, result.Issues...)
+		if result.IsLast {
+			if len(all) > maxResults {
+				return all[:maxResults], false, nil
+			}
+			return all, true, nil
+		}
+		if result.NextPageToken == "" {
+			return nil, false, fmt.Errorf("search issues (page %d): response reports more results but has no nextPageToken", page+1)
+		}
+		if len(all) >= maxResults {
+			return all[:maxResults], false, nil
+		}
+		nextPageToken = result.NextPageToken
+	}
+	return all, false, nil
 }
 
 // GetIssue fetches a single issue by ID or key.
@@ -522,6 +670,86 @@ func (c *LiveClient) GetIssue(ctx context.Context, issueIDOrKey string) (*Issue,
 		return nil, fmt.Errorf("get issue %s: %w", issueIDOrKey, err)
 	}
 	return &issue, nil
+}
+
+// AddIssueLabel adds a label without replacing any existing labels. If the
+// issue already has it, no update is sent (and no changelog entry is created).
+func (c *LiveClient) AddIssueLabel(ctx context.Context, issueIDOrKey, label string) error {
+	issue, err := c.GetIssue(ctx, issueIDOrKey)
+	if err != nil {
+		return err
+	}
+	if slices.Contains(issue.Fields.Labels, label) {
+		return nil
+	}
+	body, err := json.Marshal(map[string]any{
+		"update": map[string]any{"labels": []map[string]string{{"add": label}}},
+	})
+	if err != nil {
+		return fmt.Errorf("marshal label update: %w", err)
+	}
+	if err := c.do(ctx, http.MethodPut, "/issue/"+url.PathEscape(issueIDOrKey), bytes.NewReader(body), nil); err != nil {
+		return fmt.Errorf("add label to issue %s: %w", issueIDOrKey, err)
+	}
+	return nil
+}
+
+// RemoveIssueLabel removes a label without replacing the other labels. If
+// the issue does not have it, no update is sent (and no changelog entry is
+// created).
+func (c *LiveClient) RemoveIssueLabel(ctx context.Context, issueIDOrKey, label string) error {
+	issue, err := c.GetIssue(ctx, issueIDOrKey)
+	if err != nil {
+		return err
+	}
+	if !slices.Contains(issue.Fields.Labels, label) {
+		return nil
+	}
+	body, err := json.Marshal(map[string]any{
+		"update": map[string]any{"labels": []map[string]string{{"remove": label}}},
+	})
+	if err != nil {
+		return fmt.Errorf("marshal label update: %w", err)
+	}
+	if err := c.do(ctx, http.MethodPut, "/issue/"+url.PathEscape(issueIDOrKey), bytes.NewReader(body), nil); err != nil {
+		return fmt.Errorf("remove label from issue %s: %w", issueIDOrKey, err)
+	}
+	return nil
+}
+
+// labelPageSize is the page size LabelExists asks for; Jira caps the
+// label listing at 1000 per page.
+const labelPageSize = 1000
+
+// labelPage is one page of GET /rest/api/3/label.
+type labelPage struct {
+	Values []string `json:"values"`
+	IsLast bool     `json:"isLast"`
+}
+
+// LabelExists reports whether label is in the site's label catalog (the
+// labels already used on the site, which Jira suggests), matched exactly.
+// Jira labels need no definition, so this catalog is the only record of
+// which labels Jira knows. A catalog longer than the pagination cap is
+// reported as an error wrapping forge.ErrPaginationLimit rather than as
+// absent.
+func (c *LiveClient) LabelExists(ctx context.Context, label string) (bool, error) {
+	startAt := 0
+	for page := 0; page < maxListPages; page++ {
+		path := fmt.Sprintf("/label?startAt=%d&maxResults=%d", startAt, labelPageSize)
+		var result labelPage
+		if err := c.do(ctx, http.MethodGet, path, nil, &result); err != nil {
+			return false, fmt.Errorf("list labels (startAt=%d): %w", startAt, err)
+		}
+		if slices.Contains(result.Values, label) {
+			return true, nil
+		}
+		if result.IsLast || len(result.Values) == 0 {
+			return false, nil
+		}
+		startAt += len(result.Values)
+	}
+	return false, fmt.Errorf("list labels: %w", forge.ErrPaginationLimit)
 }
 
 // CreateIssueInput describes a new Jira issue for CreateIssue.
@@ -618,27 +846,70 @@ const maxListPages = 100
 // ?expand=properties so callers can match sticky markers stored as
 // comment properties instead of scanning body text.
 func (c *LiveClient) ListComments(ctx context.Context, issueIDOrKey string) ([]Comment, error) {
+	all, complete, err := c.ListCommentsWithCompleteness(ctx, issueIDOrKey)
+	if err != nil {
+		return nil, err
+	}
+	if !complete {
+		log.Printf("WARNING: comment listing for %s truncated at %d pages; newer comments beyond the cap are invisible to the poller", issueIDOrKey, maxListPages)
+	}
+	return all, nil
+}
+
+// ListCommentsWithCompleteness fetches an issue's comments, oldest first,
+// like ListComments, and reports whether the listing is complete. complete
+// is false when the maxListPages cap stopped the listing with comments
+// remaining; the comments read so far are still returned, so a caller can
+// use them while telling the reader the list is cut short.
+func (c *LiveClient) ListCommentsWithCompleteness(ctx context.Context, issueIDOrKey string) (comments []Comment, complete bool, err error) {
 	var all []Comment
 	startAt := 0
-	truncated := true
-	for page := 0; page < maxListPages; page++ {
+	for range maxListPages {
 		path := fmt.Sprintf("/issue/%s/comment?orderBy=created&maxResults=100&startAt=%d&expand=properties",
 			url.PathEscape(issueIDOrKey), startAt)
 		var result CommentPage
 		if err := c.do(ctx, http.MethodGet, path, nil, &result); err != nil {
-			return nil, fmt.Errorf("list comments for %s (startAt=%d): %w", issueIDOrKey, startAt, err)
+			return nil, false, fmt.Errorf("list comments for %s (startAt=%d): %w", issueIDOrKey, startAt, err)
 		}
 		all = append(all, result.Comments...)
 		if startAt+len(result.Comments) >= result.Total || len(result.Comments) == 0 {
-			truncated = false
+			return all, true, nil
+		}
+		startAt += len(result.Comments)
+	}
+	return all, false, nil
+}
+
+// ListNewestComments fetches the newest n comments of an issue, oldest
+// first, and the issue's total comment count as Jira reports it. It reads
+// newest-first (orderBy=-created), so unlike ListCommentsWithCompleteness
+// it reaches the latest comments however many the issue has.
+func (c *LiveClient) ListNewestComments(ctx context.Context, issueIDOrKey string, n int) ([]Comment, int, error) {
+	if n <= 0 {
+		return nil, 0, fmt.Errorf("list newest comments for %s: n must be positive, got %d", issueIDOrKey, n)
+	}
+	var newest []Comment
+	total := 0
+	for startAt := 0; len(newest) < n; {
+		pageSize := min(n-len(newest), 100)
+		path := fmt.Sprintf("/issue/%s/comment?orderBy=-created&maxResults=%d&startAt=%d&expand=properties",
+			url.PathEscape(issueIDOrKey), pageSize, startAt)
+		var result CommentPage
+		if err := c.do(ctx, http.MethodGet, path, nil, &result); err != nil {
+			return nil, 0, fmt.Errorf("list newest comments for %s (startAt=%d): %w", issueIDOrKey, startAt, err)
+		}
+		total = result.Total
+		newest = append(newest, result.Comments...)
+		if len(result.Comments) == 0 || startAt+len(result.Comments) >= result.Total {
 			break
 		}
 		startAt += len(result.Comments)
 	}
-	if truncated {
-		log.Printf("WARNING: comment listing for %s truncated at %d pages; newer comments beyond the cap are invisible to the poller", issueIDOrKey, maxListPages)
+	if len(newest) > n {
+		newest = newest[:n]
 	}
-	return all, nil
+	slices.Reverse(newest)
+	return newest, total, nil
 }
 
 // commentRequest is the request body shape for creating or updating a

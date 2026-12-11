@@ -16,6 +16,15 @@ import (
 	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/drivers/install/common"
 )
 
+// requireGitHubAccess is called first by every factory that installs
+// into GitHub pool orgs: such drivers need a GitHub token (minted in
+// GitHub Actions, the developer's own locally). The error wraps
+// e2etest.ErrNoLocalGitHubToken when a local run has none, so the suite
+// runner can skip rather than fail.
+func requireGitHubAccess() error {
+	return e2etest.RequireGitHubToken()
+}
+
 // orgCredential is one org's installation token and the forge client
 // built from it.
 type orgCredential struct {
@@ -123,9 +132,48 @@ func (c *orgCredentials) apiCallDiagnostics() string {
 	return strings.Join(append(lines, "all orgs: "+formatAPICalls(all)), "\n")
 }
 
+// apiQuotaDiagnostics renders one line per org and group of core rate-limit
+// readings. Clients that do not report them are left out.
+func (c *orgCredentials) apiQuotaDiagnostics() string {
+	c.mu.Lock()
+	orgs := sortedKeys(c.byOrg)
+	clients := make([]forge.Client, 0, len(orgs))
+	for _, org := range orgs {
+		clients = append(clients, c.byOrg[org].client)
+	}
+	c.mu.Unlock()
+
+	var lines []string
+	for i, org := range orgs {
+		r, ok := clients[i].(forge.APIQuotaReporter)
+		if !ok {
+			continue
+		}
+		for _, counter := range r.APIQuotaCounters() {
+			lines = append(lines, org+": "+formatAPIQuotaCounter(counter))
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// formatAPIQuotaCounter renders a group as "reset=T spread=N remaining=N/N
+// calls=N caller/METHOD=N ...", with callers sorted. spread is the gap between
+// the highest and lowest readings, and remaining is the lowest.
+func formatAPIQuotaCounter(c forge.APIQuotaCounter) string {
+	var calls int64
+	parts := make([]string, 0, len(c.Calls))
+	for _, key := range sortedKeys(c.Calls) {
+		calls += c.Calls[key]
+		parts = append(parts, fmt.Sprintf("%s=%d", key, c.Calls[key]))
+	}
+	head := fmt.Sprintf("reset=%s spread=%d remaining=%d/%d calls=%d",
+		c.Reset.UTC().Format(time.RFC3339), c.Highest-c.Lowest, c.Lowest, c.Limit, calls)
+	return strings.Join(append([]string{head}, parts...), " ")
+}
+
 // formatAPICalls renders calls as "total=N caller=N ...", callers sorted.
-// total covers the core quota only, so it compares with the org's remaining
-// quota; "caller/resource" entries are charged to another quota.
+// total covers the core quota only; "caller/resource" entries are charged to
+// another quota.
 func formatAPICalls(calls map[string]int64) string {
 	var total int64
 	parts := make([]string, 0, len(calls)+1)
@@ -247,6 +295,9 @@ func newComposedDriver(pool PoolConfig, setup orgSetupFunc) (*composedDriver, er
 	alloc, err := newSlotAllocator(pool.Layout, creds.clientFor, logf)
 	if err != nil {
 		return nil, fmt.Errorf("composed driver: %w", err)
+	}
+	if pool.PrivateOrgs {
+		alloc.orgLock = nil
 	}
 	return &composedDriver{
 		alloc:       alloc,
@@ -396,26 +447,25 @@ func (d *composedDriver) AllocateLease(ctx context.Context) (RepoLease, error) {
 	d.envMu.Unlock()
 	defer d.allocs.Done()
 
-	// Only the wait for capacity is cancelled when Finalize begins;
-	// an allocation already provisioning keeps ctx alone.
-	acquireCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	stopWatch := context.AfterFunc(acquireStop, cancel)
-	slot, _, err := d.alloc.Acquire(acquireCtx)
-	stopWatch()
-	if err != nil {
-		return RepoLease{}, fmt.Errorf("allocating repo: %w", err)
-	}
-
-	lease, env, err := d.provision(ctx, slot)
-	if err != nil {
-		// The claim created the slot repo, so it is ours to delete:
-		// release the slot rather than leaving it occupied until GC. The
-		// release runs even if ctx was cancelled.
-		if relErr := d.alloc.Release(context.WithoutCancel(ctx), slot); relErr != nil {
-			d.logf("[driver] releasing %s after failed provisioning: %v", slot, relErr)
+	// A slot whose workflow Actions never indexes (errWorkflowNotReady)
+	// is released and a fresh repo claimed, up to settleRecreateAttempts
+	// claims in total (#8654). The ensurer never recreates a slot repo
+	// itself. Any other provisioning error fails straight away.
+	var (
+		slot  Slot
+		lease RepoLease
+		env   *orgEnv
+	)
+	for attempt := 1; ; attempt++ {
+		var err error
+		slot, lease, env, err = d.claimAndProvision(ctx, acquireStop)
+		if err == nil {
+			break
 		}
-		return RepoLease{}, fmt.Errorf("allocating repo %s: %w", slot, err)
+		if !errors.Is(err, errWorkflowNotReady) || attempt >= settleRecreateAttempts || ctx.Err() != nil {
+			return RepoLease{}, err
+		}
+		d.logf("[driver] %v: claiming a fresh repo, attempt %d/%d", err, attempt+1, settleRecreateAttempts)
 	}
 
 	d.mu.Lock()
@@ -433,6 +483,33 @@ func (d *composedDriver) AllocateLease(ctx context.Context) (RepoLease, error) {
 
 	d.logf("[driver] allocated %s (mint %s; %s)", slot, env.mintURL, d.alloc.quotaSummary(slot.Org))
 	return lease, nil
+}
+
+// claimAndProvision claims one slot and provisions it. On a provisioning
+// failure the slot is released, since the claim created its repo.
+func (d *composedDriver) claimAndProvision(ctx, acquireStop context.Context) (Slot, RepoLease, *orgEnv, error) {
+	// Only the wait for capacity is cancelled when Finalize begins;
+	// an allocation already provisioning keeps ctx alone.
+	acquireCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stopWatch := context.AfterFunc(acquireStop, cancel)
+	slot, _, err := d.alloc.Acquire(acquireCtx)
+	stopWatch()
+	if err != nil {
+		return Slot{}, RepoLease{}, nil, fmt.Errorf("allocating repo: %w", err)
+	}
+
+	lease, env, err := d.provision(ctx, slot)
+	if err != nil {
+		// The claim created the slot repo, so it is ours to delete:
+		// release the slot rather than leaving it occupied until GC. The
+		// release runs even if ctx was cancelled.
+		if relErr := d.alloc.Release(context.WithoutCancel(ctx), slot); relErr != nil {
+			d.logf("[driver] releasing %s after failed provisioning: %v", slot, relErr)
+		}
+		return Slot{}, RepoLease{}, nil, fmt.Errorf("allocating repo %s: %w", slot, err)
+	}
+	return slot, lease, env, nil
 }
 
 // provision makes a freshly claimed slot ready: the org's credential and
@@ -505,6 +582,9 @@ func (d *composedDriver) provision(ctx context.Context, slot Slot) (_ RepoLease,
 
 		MintStatusGroup:       env.statusGroup,
 		MintWorkflowHostRepos: env.workflowHostRepos,
+
+		// The claim created the slot repo and EnsureRepo installed it.
+		FreshInstall: true,
 	}, env, nil
 }
 
@@ -653,6 +733,9 @@ func (d *composedDriver) logAPICallsEvery(ctx context.Context, interval time.Dur
 func (d *composedDriver) logAPICalls(when string) {
 	if diag := d.creds.apiCallDiagnostics(); diag != "" {
 		d.logf("[driver] per-org API calls %s:\n%s", when, diag)
+	}
+	if diag := d.creds.apiQuotaDiagnostics(); diag != "" {
+		d.logf("[driver] per-org quota counters %s:\n%s", when, diag)
 	}
 }
 

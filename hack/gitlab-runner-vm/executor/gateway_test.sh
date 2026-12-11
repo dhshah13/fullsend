@@ -356,13 +356,219 @@ echo "== teardown stops gateway and wipes =="
 reset_logs
 mkdir -p "${HOME}/.local/state/openshell/gateway"
 echo db > "${HOME}/.local/state/openshell/gateway/state.db"
-teardown_openshell_gateway
+# The default systemctl stub reports no unit state, so teardown reports itself
+# incomplete; the clean-marker cases below cover its status.
+teardown_openshell_gateway 2>/dev/null || true
 if [ ! -e "${HOME}/.local/state/openshell/gateway" ] \
   && grep -q 'stop openshell-gateway.service' "${SYSTEMCTL_LOG}"; then
   pass "teardown_openshell_gateway stops the unit and wipes the store"
 else
   fail "teardown did not stop+wipe"
 fi
+
+echo "== clean marker: one teardown per job, full reap when missing =="
+# systemctl reports the unit state from GW_STATE_FILE for `is-active` and
+# says active for `is-active --quiet` (wait_for_openshell_gateway). podman
+# lists SANDBOX_IDS_FILE / CONTAINER_NAMES_FILE and fails `rm` while
+# PODMAN_RM_FAIL_FILE exists.
+GW_STATE_FILE="${SHIM_DIR}/gw-state"
+SANDBOX_IDS_FILE="${SHIM_DIR}/sandbox-ids"
+CONTAINER_NAMES_FILE="${SHIM_DIR}/container-names"
+PODMAN_RM_FAIL_FILE="${SHIM_DIR}/podman-rm-fail"
+# When present, `systemctl stop` appends its lines to SANDBOX_IDS_FILE: a
+# sandbox the still-running gateway created after the first listing.
+STOP_SANDBOX_FILE="${SHIM_DIR}/stop-sandbox"
+CLEAN_MARKER="$(openshell_gateway_clean_marker)"
+cat > "${SHIM_DIR}/systemctl" <<SYS
+#!/bin/sh
+echo "\$@" >> "${SYSTEMCTL_LOG}"
+case "\$*" in
+  *is-active*--quiet*) exit 0 ;;
+  *is-active*) cat "${GW_STATE_FILE}"; exit 3 ;;
+  *' stop '*) [ ! -e "${STOP_SANDBOX_FILE}" ] || cat "${STOP_SANDBOX_FILE}" >> "${SANDBOX_IDS_FILE}" ;;
+esac
+exit 0
+SYS
+cat > "${SHIM_DIR}/podman" <<PODMAN
+#!/bin/sh
+echo "\$@" >> "${PODMAN_LOG}"
+case "\$*" in
+  *label=openshell.managed=true*) cat "${SANDBOX_IDS_FILE}" 2>/dev/null; exit 0 ;;
+  *'{{.Names}}'*) cat "${CONTAINER_NAMES_FILE}" 2>/dev/null; exit 0 ;;
+  rm*) [ ! -e "${PODMAN_RM_FAIL_FILE}" ] || exit 1 ;;
+esac
+exit 0
+PODMAN
+chmod +x "${SHIM_DIR}/systemctl" "${SHIM_DIR}/podman"
+# count_lines <file> <fixed-string>: matching lines (0 when none).
+count_lines() { { grep -F -- "$2" "$1" || true; } | wc -l | tr -d ' '; }
+# run_cleanup: run cleanup.sh like the runner does; sets CLEANUP_RC/CLEANUP_OUT.
+run_cleanup() {
+  CLEANUP_RC=0
+  CLEANUP_OUT=$(env -u JOB_RESPONSE_FILE bash "${CLEANUP}" 2>&1) || CLEANUP_RC=$?
+}
+
+# 1. Normal sequence: cleanup -> prepare's reap -> start_fresh.
+reset_logs
+rm -f "${CLEAN_MARKER}" "${PODMAN_RM_FAIL_FILE}"
+echo inactive > "${GW_STATE_FILE}"
+echo ctr-managed > "${SANDBOX_IDS_FILE}"
+printf 'openshell-ws---abc\nrunner-1\n' > "${CONTAINER_NAMES_FILE}"
+mkdir -p "${HOME}/.local/state/openshell/gateway"
+echo db > "${HOME}/.local/state/openshell/gateway/state.db"
+run_cleanup
+if [ "${CLEANUP_RC}" -eq 0 ] && [ -f "${CLEAN_MARKER}" ] \
+  && [ ! -e "${HOME}/.local/state/openshell/gateway" ]; then
+  pass "cleanup.sh tears the gateway down and writes the clean marker"
+else
+  fail "cleanup.sh rc=${CLEANUP_RC}, marker present=$([ -f "${CLEAN_MARKER}" ] && echo yes || echo no): ${CLEANUP_OUT}"
+fi
+: > "${SANDBOX_IDS_FILE}"
+: > "${CONTAINER_NAMES_FILE}"
+reset_logs
+OPENSHELL_GATEWAY_KNOWN_CLEAN=0
+reap_orphaned_openshell > "${SHIM_DIR}/reap.out"
+if grep -q 'skipping the leftover reap' "${SHIM_DIR}/reap.out" \
+  && [ "${OPENSHELL_GATEWAY_KNOWN_CLEAN}" = 1 ] && [ ! -e "${CLEAN_MARKER}" ] \
+  && [ ! -s "${SYSTEMCTL_LOG}" ] && [ ! -s "${PODMAN_LOG}" ]; then
+  pass "prepare's reap skips the teardown and consumes the marker after a clean cleanup"
+else
+  fail "prepare's reap with a marker (flag=${OPENSHELL_GATEWAY_KNOWN_CLEAN}): $(tr '\n' '|' < "${SHIM_DIR}/reap.out")"
+fi
+if start_fresh_openshell_gateway >/dev/null \
+  && [ "$(count_lines "${SYSTEMCTL_LOG}" 'stop openshell-gateway.service')" = 0 ] \
+  && [ "$(count_lines "${PODMAN_LOG}" 'label=openshell.managed=true')" = 0 ] \
+  && grep -q 'start openshell-gateway.service' "${SYSTEMCTL_LOG}"; then
+  pass "start_fresh skips its own stop/reap/wipe when the state is known clean"
+else
+  fail "start_fresh after a clean reap: systemctl $(tr '\n' '|' < "${SYSTEMCTL_LOG}") podman $(tr '\n' '|' < "${PODMAN_LOG}")"
+fi
+if [ ! -e "${CLEAN_MARKER}" ] && [ "${OPENSHELL_GATEWAY_KNOWN_CLEAN}" = 0 ]; then
+  pass "starting a gateway leaves no clean marker or known-clean flag behind"
+else
+  fail "marker or flag survived start_fresh (flag=${OPENSHELL_GATEWAY_KNOWN_CLEAN})"
+fi
+
+# Whole job sequence in one count: one stop, one sandbox listing.
+reset_logs
+rm -f "${CLEAN_MARKER}"
+run_cleanup
+reap_orphaned_openshell >/dev/null
+start_fresh_openshell_gateway >/dev/null || true
+if [ "$(count_lines "${SYSTEMCTL_LOG}" 'stop openshell-gateway.service')" = 1 ] \
+  && [ "$(count_lines "${SYSTEMCTL_LOG}" 'disable openshell-gateway.service')" = 1 ] \
+  && [ "$(count_lines "${PODMAN_LOG}" 'label=openshell.managed=true')" = 2 ]; then
+  # Two listings: teardown reaps before and after the stop; prepare's reap and
+  # start_fresh add none.
+  pass "cleanup -> prepare reap -> start_fresh tears the gateway down once"
+else
+  fail "normal sequence did more than one teardown: systemctl $(tr '\n' '|' < "${SYSTEMCTL_LOG}") podman $(tr '\n' '|' < "${PODMAN_LOG}")"
+fi
+
+# 2. Marker missing (crash, killed job, first job on a VM): full reap.
+reset_logs
+rm -f "${CLEAN_MARKER}"
+printf 'openshell-leftover\n' > "${CONTAINER_NAMES_FILE}"
+mkdir -p "${HOME}/.local/state/openshell/tls"
+echo cert > "${HOME}/.local/state/openshell/tls/ca.crt"
+OPENSHELL_GATEWAY_KNOWN_CLEAN=0
+reap_orphaned_openshell >/dev/null
+if grep -q 'rm -f -- openshell-leftover' "${PODMAN_LOG}" \
+  && grep -q 'stop openshell-gateway.service' "${SYSTEMCTL_LOG}" \
+  && [ ! -e "${HOME}/.local/state/openshell/tls" ]; then
+  pass "a missing marker makes prepare's reap do the full teardown"
+else
+  fail "missing-marker reap: podman $(tr '\n' '|' < "${PODMAN_LOG}") systemctl $(tr '\n' '|' < "${SYSTEMCTL_LOG}")"
+fi
+: > "${CONTAINER_NAMES_FILE}"
+
+# 2b. A sandbox the running gateway creates after the first listing is reaped
+# after the stop, before the clean marker is written.
+reset_logs
+rm -f "${CLEAN_MARKER}" "${PODMAN_RM_FAIL_FILE}"
+echo inactive > "${GW_STATE_FILE}"
+: > "${SANDBOX_IDS_FILE}"
+echo ctr-late > "${STOP_SANDBOX_FILE}"
+run_cleanup
+if [ "${CLEANUP_RC}" -eq 0 ] && [ -f "${CLEAN_MARKER}" ] \
+  && grep -q 'rm -f -- ctr-late' "${PODMAN_LOG}"; then
+  pass "cleanup.sh reaps a sandbox created before the gateway stopped, then writes the marker"
+else
+  fail "late sandbox: rc=${CLEANUP_RC}, podman $(tr '\n' '|' < "${PODMAN_LOG}"): ${CLEANUP_OUT}"
+fi
+# The same late sandbox that cannot be removed must leave no marker.
+reset_logs
+rm -f "${CLEAN_MARKER}"
+: > "${SANDBOX_IDS_FILE}"
+: > "${PODMAN_RM_FAIL_FILE}"
+run_cleanup
+if [ "${CLEANUP_RC}" -eq 0 ] && [ ! -e "${CLEAN_MARKER}" ]; then
+  pass "cleanup.sh writes no marker when the post-stop reap cannot remove a sandbox"
+else
+  fail "late sandbox stuck: rc=${CLEANUP_RC}: ${CLEANUP_OUT}"
+fi
+rm -f "${STOP_SANDBOX_FILE}" "${PODMAN_RM_FAIL_FILE}"
+: > "${SANDBOX_IDS_FILE}"
+
+# 3. A failed teardown writes no marker, and cleanup.sh still succeeds.
+reset_logs
+rm -f "${CLEAN_MARKER}"
+echo active > "${GW_STATE_FILE}"
+run_cleanup
+if [ "${CLEANUP_RC}" -eq 0 ] && [ ! -e "${CLEAN_MARKER}" ] \
+  && printf '%s' "${CLEANUP_OUT}" | grep -q 'teardown was incomplete'; then
+  pass "cleanup.sh exits 0 and writes no marker when the unit stays active"
+else
+  fail "cleanup.sh with an active unit: rc=${CLEANUP_RC}: ${CLEANUP_OUT}"
+fi
+echo inactive > "${GW_STATE_FILE}"
+echo ctr-stuck > "${SANDBOX_IDS_FILE}"
+: > "${PODMAN_RM_FAIL_FILE}"
+mark_openshell_gateway_clean_marker
+run_cleanup
+if [ "${CLEANUP_RC}" -eq 0 ] && [ ! -e "${CLEAN_MARKER}" ]; then
+  pass "cleanup.sh drops a stale marker and writes none when a sandbox cannot be removed"
+else
+  fail "cleanup.sh with a stuck sandbox: rc=${CLEANUP_RC}: ${CLEANUP_OUT}"
+fi
+rm -f "${PODMAN_RM_FAIL_FILE}"
+: > "${SANDBOX_IDS_FILE}"
+
+# 4. cleanup.sh is idempotent.
+run_cleanup
+first_rc="${CLEANUP_RC}"
+run_cleanup
+if [ "${first_rc}" -eq 0 ] && [ "${CLEANUP_RC}" -eq 0 ] && [ -f "${CLEAN_MARKER}" ]; then
+  pass "cleanup.sh exits 0 when run twice and leaves the marker"
+else
+  fail "cleanup.sh re-run: rc=${first_rc}/${CLEANUP_RC}: ${CLEANUP_OUT}"
+fi
+
+# 5. Anything that may start a gateway drops the marker and the flag.
+mark_openshell_gateway_clean_marker
+OPENSHELL_GATEWAY_KNOWN_CLEAN=1
+prepare_openshell_upgrade 0.1.1 >/dev/null 2>&1
+if [ ! -e "${CLEAN_MARKER}" ] && [ "${OPENSHELL_GATEWAY_KNOWN_CLEAN}" = 0 ]; then
+  pass "prepare_openshell_upgrade drops the marker before the installer starts a gateway"
+else
+  fail "prepare_openshell_upgrade left marker or flag (flag=${OPENSHELL_GATEWAY_KNOWN_CLEAN})"
+fi
+rm -rf "${HOME}/.config/openshell"
+mark_openshell_gateway_clean_marker
+OPENSHELL_GATEWAY_KNOWN_CLEAN=0
+reset_logs
+start_fresh_openshell_gateway >/dev/null || true
+if [ ! -e "${CLEAN_MARKER}" ] && grep -q 'stop openshell-gateway.service' "${SYSTEMCTL_LOG}"; then
+  pass "start_fresh without a clean reap in this process still does its full stop/reap/wipe"
+else
+  fail "start_fresh without known-clean state: $(tr '\n' '|' < "${SYSTEMCTL_LOG}")"
+fi
+
+# Restore the default stubs for the cases below.
+rm -f "${CLEAN_MARKER}"
+printf '#!/bin/sh\necho "$@" >> "%s"\nexit 0\n' "${PODMAN_LOG}" > "${SHIM_DIR}/podman"
+printf '#!/bin/sh\necho "$@" >> "%s"\nexit 0\n' "${SYSTEMCTL_LOG}" > "${SHIM_DIR}/systemctl"
+chmod +x "${SHIM_DIR}/podman" "${SHIM_DIR}/systemctl"
 
 echo "== pin_supervisor_image writes a schema-v2 gateway.toml =="
 GW_TOML="${HOME}/.config/openshell/gateway.toml"
@@ -632,10 +838,13 @@ add_release_tag() {
 # Runs ensure_job_openshell_gateway in that world; leaves its stderr in JOB_ERR.
 # The pulled image carries the digests of the image Fullsend published for its
 # revision (index digest plus an unrelated one) unless IMAGE_DIGESTS_OVERRIDE
-# is set (use "-" for an image podman records no digests for).
+# is set (use "-" for an image podman records no digests for). Each run starts
+# with an empty image-pin cache, so it exercises the full registry check,
+# unless KEEP_IMAGE_PIN_CACHE=1 keeps what earlier runs cached.
 run_job() {
   local image="$1" rev="$2" job="$3" host="$4"
   reset_logs
+  [ "${KEEP_IMAGE_PIN_CACHE:-}" = "1" ] || rm -rf "$(fullsend_pin_cache_dir)"
   : > "${INSTALL_ENV_LOG}"
   printf '%s\n' "${rev}" > "${IMAGE_REVISION_FILE}"
   if [ "${IMAGE_DIGESTS_OVERRIDE:-}" = "-" ]; then
@@ -1078,6 +1287,114 @@ else
   fail "a rejected commit was cached"
 fi
 
+echo "== provenance results are cached by the pulled image's digest =="
+PIN_CACHE="$(fullsend_pin_cache_dir)"
+NEW_DIGEST="$(digest_of "${REV_NEW}")"
+NEW_ENTRY="${PIN_CACHE}/${NEW_DIGEST#sha256:}"
+# no_provenance_calls: the last run made no GHCR or pin-file request.
+no_provenance_calls() {
+  ! grep -q 'ghcr.io/token' "${CURL_LOG}" \
+    && ! grep -q 'ghcr.io/v2/' "${CURL_LOG}" \
+    && ! grep -q 'raw.githubusercontent.com/fullsend-ai/' "${CURL_LOG}"
+}
+# full_provenance_calls: the last run asked GHCR and fetched the pin file.
+full_provenance_calls() {
+  grep -q 'ghcr.io/token' "${CURL_LOG}" \
+    && grep -q 'ghcr.io/v2/fullsend-ai/fullsend-runner/manifests/' "${CURL_LOG}" \
+    && grep -q 'raw.githubusercontent.com/fullsend-ai/fullsend/' "${CURL_LOG}"
+}
+rm -rf "${HOME}/.local/state/fullsend"
+run_job "registry.example.com/runner:dev" "${REV_NEW}" 7.0.2 7.0.2
+if [ "${JOB_RC}" -eq 0 ] && full_provenance_calls \
+  && [ "$(cat "${NEW_ENTRY}" 2>/dev/null)" = "${REV_NEW} 7.0.2 ${SHA_NEW}" ] \
+  && [ "$(find "${PIN_CACHE}" -type f | wc -l | tr -d ' ')" = "1" ]; then
+  pass "a verified image is cached under the digest the registry confirmed only"
+else
+  fail "first verification: rc=${JOB_RC} err=${JOB_ERR} entry=$(cat "${NEW_ENTRY}" 2>&1) files=$(find "${PIN_CACHE}" -type f 2>&1 | tr '\n' ' ')"
+fi
+# Hit: take the registry and pin file away so only the cache can answer.
+mv "${NET_DIR}/ghcr-${NEW_DIGEST}" "${NET_DIR}/ghcr-${NEW_DIGEST}.off"
+mv "${NET_DIR}/pin-${REV_NEW}" "${NET_DIR}/pin-${REV_NEW}.off"
+KEEP_IMAGE_PIN_CACHE=1 run_job "registry.example.com/runner:dev" "${REV_NEW}" 7.0.2 7.0.2
+if [ "${JOB_RC}" -eq 0 ] && no_provenance_calls \
+  && grep -q 'start openshell-gateway.service' "${SYSTEMCTL_LOG}" \
+  && grep -qx 'supervisor_image = "ghcr.io/nvidia/openshell/supervisor:7.0.2"' "${HOME}/.config/openshell/gateway.toml"; then
+  pass "a second job with the same digest makes no GHCR or pin-file request"
+else
+  fail "cache hit: rc=${JOB_RC} err=${JOB_ERR} curl=$(tr '\n' '|' < "${CURL_LOG}")"
+fi
+# A cache hit still installs the cached pin's commit on a host that differs.
+KEEP_IMAGE_PIN_CACHE=1 assert_switch "registry.example.com/runner:dev" "${REV_NEW}" 7.0.2 7.0.1 "${SHA_NEW}" "cache hit on a differing host"
+# Guard: a cached pin never bypasses the image-version comparison.
+KEEP_IMAGE_PIN_CACHE=1 run_job "registry.example.com/runner:dev" "${REV_NEW}" 7.0.1 7.0.1
+refused "cache hit for an image reporting a version other than its pin"
+if [[ "${JOB_ERR}" == *"reports OpenShell 7.0.1"*"pins 7.0.2"* ]] && no_provenance_calls; then
+  pass "cache hit still compares the image's version with the cached pin"
+else
+  fail "cache hit version guard: err=${JOB_ERR}"
+fi
+# The commit checks still run before the cache is read.
+mv "${NET_DIR}/compare-${REV_NEW}" "${NET_DIR}/compare-${REV_NEW}.off"
+rm -rf "${HOME}/.local/state/fullsend/verified-revisions"
+KEEP_IMAGE_PIN_CACHE=1 run_job "registry.example.com/runner:dev" "${REV_NEW}" 7.0.2 7.0.2
+mv "${NET_DIR}/compare-${REV_NEW}.off" "${NET_DIR}/compare-${REV_NEW}"
+refused "cache hit whose commit can no longer be shown to be on main"
+mv "${NET_DIR}/ghcr-${NEW_DIGEST}.off" "${NET_DIR}/ghcr-${NEW_DIGEST}"
+mv "${NET_DIR}/pin-${REV_NEW}.off" "${NET_DIR}/pin-${REV_NEW}"
+
+# Miss: another digest of the same commit runs the full verification.
+OTHER_DIGEST="$(digest_of "other-build-${REV_NEW}")"
+publish_image "${REV_NEW}" "${OTHER_DIGEST}"
+IMAGE_DIGESTS_OVERRIDE="${OTHER_DIGEST}" KEEP_IMAGE_PIN_CACHE=1 \
+  run_job "registry.example.com/runner:dev" "${REV_NEW}" 7.0.2 7.0.2
+if [ "${JOB_RC}" -eq 0 ] && full_provenance_calls \
+  && grep -q "manifests/${OTHER_DIGEST}" "${CURL_LOG}" \
+  && [ -f "${PIN_CACHE}/${OTHER_DIGEST#sha256:}" ]; then
+  pass "a different digest misses the cache and runs the full verification"
+else
+  fail "cache miss: rc=${JOB_RC} err=${JOB_ERR} curl=$(tr '\n' '|' < "${CURL_LOG}")"
+fi
+rm -f "${NET_DIR}/ghcr-${OTHER_DIGEST}"
+# An entry naming another commit, or one that does not parse, is not trusted.
+OLD_DIGEST="$(digest_of "${REV_OLD}")"
+for _entry in "${REV_NEW} 7.0.2 ${SHA_NEW}" "${REV_OLD} 7.0.2" "${REV_OLD} not-a-version ${SHA_NEW}"; do
+  printf '%s\n' "${_entry}" > "${PIN_CACHE}/${OLD_DIGEST#sha256:}"
+  KEEP_IMAGE_PIN_CACHE=1 run_job "registry.example.com/runner:dev" "${REV_OLD}" 7.0.1 7.0.1
+  if [ "${JOB_RC}" -eq 0 ] && full_provenance_calls \
+    && [ "$(cat "${PIN_CACHE}/${OLD_DIGEST#sha256:}")" = "${REV_OLD} 7.0.1 ${SHA_OLD}" ]; then
+    pass "cache entry '${_entry}' is ignored and replaced after a full verification"
+  else
+    fail "untrusted cache entry '${_entry}': rc=${JOB_RC} err=${JOB_ERR} curl=$(tr '\n' '|' < "${CURL_LOG}")"
+  fi
+done
+
+# Failures are never cached, and a later success still verifies in full.
+rm -rf "${PIN_CACHE}"
+mv "${NET_DIR}/ghcr-${NEW_DIGEST}" "${NET_DIR}/ghcr-${NEW_DIGEST}.off"
+KEEP_IMAGE_PIN_CACHE=1 run_job "registry.example.com/runner:dev" "${REV_NEW}" 7.0.2 7.0.2
+refused "unpublished digest (registry 404)"
+touch "${NET_DIR}/ghcr-net-error"
+KEEP_IMAGE_PIN_CACHE=1 run_job "registry.example.com/runner:dev" "${REV_NEW}" 7.0.2 7.0.2
+rm -f "${NET_DIR}/ghcr-net-error"
+refused "registry lookup error"
+mv "${NET_DIR}/ghcr-${NEW_DIGEST}.off" "${NET_DIR}/ghcr-${NEW_DIGEST}"
+mv "${NET_DIR}/pin-${REV_NEW}" "${NET_DIR}/pin-${REV_NEW}.off"
+KEEP_IMAGE_PIN_CACHE=1 run_job "registry.example.com/runner:dev" "${REV_NEW}" 7.0.2 7.0.2
+mv "${NET_DIR}/pin-${REV_NEW}.off" "${NET_DIR}/pin-${REV_NEW}"
+refused "published image whose pin file cannot be fetched"
+if [ ! -e "${PIN_CACHE}" ] || [ -z "$(find "${PIN_CACHE}" -type f)" ]; then
+  pass "a registry 404, a lookup error, and a failed pin fetch leave no cache entry"
+else
+  fail "a failed verification was cached: $(find "${PIN_CACHE}" -type f | tr '\n' ' ')"
+fi
+KEEP_IMAGE_PIN_CACHE=1 run_job "registry.example.com/runner:dev" "${REV_NEW}" 7.0.2 7.0.2
+if [ "${JOB_RC}" -eq 0 ] && full_provenance_calls \
+  && [ "$(cat "${NEW_ENTRY}" 2>/dev/null)" = "${REV_NEW} 7.0.2 ${SHA_NEW}" ]; then
+  pass "a success after earlier failures runs the full verification, then caches"
+else
+  fail "success after failures: rc=${JOB_RC} err=${JOB_ERR} curl=$(tr '\n' '|' < "${CURL_LOG}")"
+fi
+
 OPENSHELL_VERSION="${_saved_version}"
 OPENSHELL_SHA="${_saved_sha}"
 
@@ -1124,6 +1441,116 @@ if prune_unused_podman_storage "registry.example.com/job:latest" \
 else
   fail "prune_unused_podman_storage did not forward the extra keep-ref: $(tr '\n' '|' < "${PRUNE_LOG}")"
 fi
+
+echo "== stage_openshell_config =="
+# The running gateway creates and deletes SQLite files under
+# ~/.config/openshell while prepare.sh stages it; a raw `cp -a` of the tree
+# failed with "cannot stat .../gateway/openshell.db-journal" (#9686).
+if grep -Fq 'stage_openshell_config "${OPENSHELL_CONFIG}"' "${PREPARE}" \
+  && grep -Fq 'openshell_gateway_state' "${PREPARE}" \
+  && ! grep -Fq 'cp -a "${OPENSHELL_CONFIG}"' "${PREPARE}"; then
+  pass "prepare.sh stages the OpenShell config via stage_openshell_config"
+else
+  fail "prepare.sh must stage the OpenShell config via stage_openshell_config, not cp -a"
+fi
+
+STAGE_SRC="${FAKE_HOME}/stage-src"
+STAGE_DEST="${FAKE_HOME}/stage-dest"
+mkdir -p "${STAGE_SRC}/gateways/openshell/mtls" "${STAGE_SRC}/gateway"
+printf 'cfg\n' > "${STAGE_SRC}/gateway.toml"
+printf 'cert\n' > "${STAGE_SRC}/gateways/openshell/mtls/ca.crt"
+printf 'key\n' > "${STAGE_SRC}/gateways/openshell/mtls/tls.key"
+chmod 600 "${STAGE_SRC}/gateways/openshell/mtls/tls.key"
+chmod 700 "${STAGE_SRC}/gateways"
+ln -s openshell "${STAGE_SRC}/gateways/active"
+for f in openshell.db openshell.db-journal openshell.db-wal openshell.db-shm; do
+  printf 'sqlite\n' > "${STAGE_SRC}/gateway/${f}"
+done
+mkdir -p "${STAGE_DEST}/stale"
+
+if stage_openshell_config "${STAGE_SRC}" "${STAGE_DEST}" \
+  && [ "$(cat "${STAGE_DEST}/gateway.toml")" = "cfg" ] \
+  && [ "$(cat "${STAGE_DEST}/gateways/openshell/mtls/ca.crt")" = "cert" ] \
+  && [ "$(cat "${STAGE_DEST}/gateways/openshell/mtls/tls.key")" = "key" ] \
+  && [ "$(stat -c %a "${STAGE_DEST}/gateways/openshell/mtls/tls.key")" = "600" ] \
+  && [ "$(stat -c %a "${STAGE_DEST}/gateways")" = "700" ] \
+  && [ "$(readlink "${STAGE_DEST}/gateways/active")" = "openshell" ] \
+  && [ -d "${STAGE_DEST}/gateway" ] \
+  && [ ! -e "${STAGE_DEST}/stale" ] \
+  && [ -z "$(find "${STAGE_DEST}" -name '*.db*')" ]; then
+  pass "stage_openshell_config copies credentials and config, skips SQLite files"
+else
+  fail "stage_openshell_config staged an unexpected tree: $(cd "${STAGE_DEST}" 2>/dev/null && find . | sort | tr '\n' ' ')"
+fi
+
+rm -f "${STAGE_SRC}/gateway/openshell.db-journal"
+if stage_openshell_config "${STAGE_SRC}" "${STAGE_DEST}" \
+  && [ -f "${STAGE_DEST}/gateways/openshell/mtls/tls.key" ]; then
+  pass "stage_openshell_config succeeds when the gateway journal is absent"
+else
+  fail "stage_openshell_config must not need the gateway journal"
+fi
+
+# A cp shim that deletes "vanishing" before failing (as `cp` sees a file the
+# gateway removed mid-copy) and fails on "unreadable" while leaving it.
+REAL_CP="$(command -v cp)"
+printf '#!/bin/sh\nfor a in "$@"; do last2="$prev"; prev="$a"; done\ncase "$last2" in\n  */vanishing) rm -f "$last2"; echo "cp: cannot stat $last2" >&2; exit 1 ;;\n  */unreadable) echo "cp: cannot open $last2: Permission denied" >&2; exit 1 ;;\nesac\nexec "%s" "$@"\n' \
+  "${REAL_CP}" > "${SHIM_DIR}/cp"
+chmod +x "${SHIM_DIR}/cp"
+hash -r # earlier cp calls cached /usr/bin/cp; pick up the shim
+
+printf 'tmp\n' > "${STAGE_SRC}/gateway/vanishing"
+if stage_openshell_config "${STAGE_SRC}" "${STAGE_DEST}" 2>/dev/null \
+  && [ ! -e "${STAGE_DEST}/gateway/vanishing" ] \
+  && [ -f "${STAGE_DEST}/gateways/openshell/mtls/tls.key" ]; then
+  pass "stage_openshell_config skips a file that vanishes mid-copy"
+else
+  fail "stage_openshell_config must tolerate a file vanishing mid-copy"
+fi
+
+printf 'secret\n' > "${STAGE_SRC}/gateways/openshell/mtls/unreadable"
+if stage_err=$(stage_openshell_config "${STAGE_SRC}" "${STAGE_DEST}" 2>&1); then
+  fail "stage_openshell_config must fail when an existing file cannot be copied"
+elif printf '%s' "${stage_err}" | grep -Fq "could not copy ${STAGE_SRC}/gateways/openshell/mtls/unreadable"; then
+  pass "stage_openshell_config fails with the path when an existing file cannot be copied"
+else
+  fail "stage_openshell_config failure did not name the file: ${stage_err}"
+fi
+rm -f "${SHIM_DIR}/cp"
+hash -r
+
+# A traversal failure (find prints entries, then exits non-zero as for an
+# unreadable subdirectory) must not pass as a complete staging tree.
+REAL_FIND="$(command -v find)"
+printf '#!/bin/sh\n"%s" "$@"\necho "find: cannot read directory: Permission denied" >&2\nexit 1\n' \
+  "${REAL_FIND}" > "${SHIM_DIR}/find"
+chmod +x "${SHIM_DIR}/find"
+hash -r
+if stage_err=$(stage_openshell_config "${STAGE_SRC}" "${STAGE_DEST}" 2>&1); then
+  fail "stage_openshell_config must fail when listing the config tree fails"
+elif printf '%s' "${stage_err}" | grep -Fq "could not list ${STAGE_SRC}"; then
+  pass "stage_openshell_config fails when listing the config tree fails"
+else
+  fail "stage_openshell_config listing failure did not name the tree: ${stage_err}"
+fi
+rm -f "${SHIM_DIR}/find"
+hash -r
+
+echo "== openshell_gateway_state =="
+printf '#!/bin/sh\necho "$@" >> "%s"\ncase "$*" in *is-active*) echo activating; exit 3;; esac\nexit 0\n' \
+  "${SYSTEMCTL_LOG}" > "${SHIM_DIR}/systemctl"
+if [ "$(openshell_gateway_state)" = "activating" ]; then
+  pass "openshell_gateway_state reports the unit's systemd state"
+else
+  fail "openshell_gateway_state did not report the unit state: $(openshell_gateway_state)"
+fi
+printf '#!/bin/sh\nexit 1\n' > "${SHIM_DIR}/systemctl"
+if [ "$(openshell_gateway_state)" = "unknown" ]; then
+  pass "openshell_gateway_state reports unknown when systemctl gives no state"
+else
+  fail "openshell_gateway_state should report unknown: $(openshell_gateway_state)"
+fi
+printf '#!/bin/sh\necho "$@" >> "%s"\nexit 0\n' "${SYSTEMCTL_LOG}" > "${SHIM_DIR}/systemctl"
 
 if [ "${FAILURES}" -ne 0 ]; then
   echo "${FAILURES} case(s) failed" >&2

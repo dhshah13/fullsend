@@ -19,7 +19,7 @@ import (
 )
 
 func TestNewForgeTrackerClient_UnsupportedTracker(t *testing.T) {
-	_, err := newForgeTrackerClient("servicenow", "")
+	_, err := newForgeTrackerClient("servicenow", "", "")
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "unsupported tracker")
 	assert.Contains(t, err.Error(), "servicenow")
@@ -30,7 +30,7 @@ func TestNewForgeTrackerClient_GitHub_NoToken(t *testing.T) {
 	// which may or may not be available. We just verify it doesn't panic.
 	t.Setenv("GH_TOKEN", "")
 	t.Setenv("GITHUB_TOKEN", "")
-	_, err := newForgeTrackerClient(trackerGitHub, "")
+	_, err := newForgeTrackerClient(trackerGitHub, "", "")
 	// Error is acceptable (no token available in CI) — we're testing
 	// that the code path runs without panicking.
 	if err != nil {
@@ -39,26 +39,46 @@ func TestNewForgeTrackerClient_GitHub_NoToken(t *testing.T) {
 }
 
 func TestNewForgeTrackerClient_GitHub_ExplicitToken(t *testing.T) {
-	tc, err := newForgeTrackerClient(trackerGitHub, "ghp_test123")
+	tc, err := newForgeTrackerClient(trackerGitHub, "ghp_test123", "")
 	assert.NoError(t, err)
 	assert.NotNil(t, tc)
 }
 
+func TestNewGitHubTrackerForgeClient_BaseURL(t *testing.T) {
+	t.Setenv("GITHUB_API_URL", "https://ghes.example.com/api/v3")
+
+	fc, err := newGitHubTrackerForgeClient("tok", "https://github.com")
+	require.NoError(t, err)
+	assert.Equal(t, "https://api.github.com", fc.BaseURL(), "explicit github.com must not follow GITHUB_API_URL")
+
+	fc, err = newGitHubTrackerForgeClient("tok", "https://GitHub.com/")
+	require.NoError(t, err)
+	assert.Equal(t, "https://api.github.com", fc.BaseURL())
+
+	fc, err = newGitHubTrackerForgeClient("tok", "https://other.example.com")
+	require.NoError(t, err)
+	assert.Equal(t, "https://other.example.com/api/v3", fc.BaseURL())
+
+	fc, err = newGitHubTrackerForgeClient("tok", "")
+	require.NoError(t, err)
+	assert.Equal(t, "https://ghes.example.com/api/v3", fc.BaseURL(), "omitted base_url keeps the GITHUB_API_URL fallback")
+}
+
 func TestNewForgeTrackerClient_GitLab_NoToken(t *testing.T) {
 	t.Setenv("GITLAB_TOKEN", "")
-	_, err := newForgeTrackerClient(trackerGitLab, "")
+	_, err := newForgeTrackerClient(trackerGitLab, "", "")
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "GitLab token")
 }
 
 func TestNewForgeTrackerClient_GitLab_ExplicitToken(t *testing.T) {
-	tc, err := newForgeTrackerClient(trackerGitLab, "glpat-test123")
+	tc, err := newForgeTrackerClient(trackerGitLab, "glpat-test123", "")
 	assert.NoError(t, err)
 	assert.NotNil(t, tc)
 }
 
 func TestNewForgeTrackerClient_JiraNotForge(t *testing.T) {
-	_, err := newForgeTrackerClient(trackerJira, "token")
+	_, err := newForgeTrackerClient(trackerJira, "token", "")
 	assert.Error(t, err)
 }
 
@@ -116,7 +136,7 @@ func TestNewConfiguredTrackerClient_Jira(t *testing.T) {
 	t.Run("malformed config", func(t *testing.T) {
 		_, err := newConfiguredTrackerClient(trackerJira, "", writeJiraPollConfig(t, "tracker:\n  jira:\n    email: a@example.com\n"), nil)
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "loading config for tracker.jira")
+		assert.Contains(t, err.Error(), "loading config for tracker settings")
 	})
 }
 
@@ -133,7 +153,20 @@ func TestNewConfiguredTrackerClient_JiraLegacyTokenHint(t *testing.T) {
 	_, err := newConfiguredTrackerClient(trackerJira, "", "", parseTestConfig(t, testJiraConfig))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), jira.TokenEnvVar+" is required")
-	assert.Contains(t, err.Error(), "legacy JIRA_TOKEN is no longer read")
+	assert.Contains(t, err.Error(), "JIRA_TOKEN is no longer read; store the same token as "+
+		jira.TokenEnvVar+" (and the email as "+jira.EmailEnvVar+"), or use "+
+		jira.ClientIDEnvVar+" and "+jira.ClientSecretEnvVar)
+	assert.Contains(t, err.Error(), "tracker.jira.base_url")
+	assert.NotContains(t, err.Error(), "legacy-token")
+}
+
+func TestNewConfiguredTrackerClient_JiraLegacyTokenHintNotShownWithNewToken(t *testing.T) {
+	t.Setenv(jira.TokenEnvVar, "new-token")
+	t.Setenv(jira.ClientIDEnvVar, "client-id")
+	t.Setenv("JIRA_TOKEN", "legacy-token")
+	_, err := newConfiguredTrackerClient(trackerJira, "", "", parseTestConfig(t, testJiraConfig))
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "JIRA_TOKEN is no longer read")
 	assert.NotContains(t, err.Error(), "legacy-token")
 }
 
@@ -147,11 +180,11 @@ func TestNewJiraTrackerClientFromConfig(t *testing.T) {
 	t.Setenv(jira.TokenEnvVar, "jira-token")
 	t.Setenv("GITHUB_ACTIONS", "")
 
-	tc, err := newJiraTrackerClientFromConfig(parseTestConfig(t, testJiraConfig).IssueTracking())
+	tc, err := newJiraTrackerClientFromConn(lookupJiraConn(parseTestConfig(t, testJiraConfig)))
 	require.NoError(t, err)
 	assert.NotNil(t, tc)
 
-	_, err = newJiraTrackerClientFromConfig(nil)
+	_, err = newJiraTrackerClientFromConn(lookupJiraConn(nil))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "tracker.jira.base_url")
 }
@@ -166,7 +199,7 @@ func TestNewJiraTrackerClient_MasksTokenInGitHubActions(t *testing.T) {
 	os.Stderr = w
 	t.Cleanup(func() { os.Stderr = origStderr })
 
-	tc, err := newJiraTrackerClientFromConfig(parseTestConfig(t, testJiraConfig).IssueTracking())
+	tc, err := newJiraTrackerClientFromConn(lookupJiraConn(parseTestConfig(t, testJiraConfig)))
 	os.Stderr = origStderr
 	require.NoError(t, w.Close())
 	require.NoError(t, err)
@@ -175,6 +208,31 @@ func TestNewJiraTrackerClient_MasksTokenInGitHubActions(t *testing.T) {
 	out, err := io.ReadAll(r)
 	require.NoError(t, err)
 	assert.Contains(t, string(out), "::add-mask::jira-token")
+}
+
+func TestNewJiraTrackerClient_MasksOAuthClientCredentials(t *testing.T) {
+	t.Setenv(jira.TokenEnvVar, "")
+	t.Setenv(jira.EmailEnvVar, "")
+	t.Setenv(jira.ClientIDEnvVar, "oauth-client-id")
+	t.Setenv(jira.ClientSecretEnvVar, "oauth-client-secret")
+	t.Setenv("GITHUB_ACTIONS", "true")
+
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	origStderr := os.Stderr
+	os.Stderr = w
+	t.Cleanup(func() { os.Stderr = origStderr })
+
+	tc, err := newJiraTrackerClientFromConn(lookupJiraConn(parseTestConfig(t, testJiraConfig)))
+	os.Stderr = origStderr
+	require.NoError(t, w.Close())
+	require.NoError(t, err)
+	assert.NotNil(t, tc)
+
+	out, err := io.ReadAll(r)
+	require.NoError(t, err)
+	assert.Contains(t, string(out), "::add-mask::oauth-client-id\n")
+	assert.Contains(t, string(out), "::add-mask::oauth-client-secret\n")
 }
 
 func TestNewJiraTrackerClient_EscapesMaskedToken(t *testing.T) {
@@ -187,7 +245,7 @@ func TestNewJiraTrackerClient_EscapesMaskedToken(t *testing.T) {
 	os.Stderr = w
 	t.Cleanup(func() { os.Stderr = origStderr })
 
-	_, err = newJiraTrackerClientFromConfig(parseTestConfig(t, testJiraConfig).IssueTracking())
+	_, err = newJiraTrackerClientFromConn(lookupJiraConn(parseTestConfig(t, testJiraConfig)))
 	os.Stderr = origStderr
 	require.NoError(t, w.Close())
 	require.NoError(t, err)
@@ -222,10 +280,13 @@ func newJiraGatewayServer(t *testing.T) *jiraGatewayServer {
 		g.mu.Unlock()
 		_, _ = w.Write([]byte(`{"key":"PROJ-7","fields":{"summary":"title"}}`))
 	})
+	mux.HandleFunc("/oauth/token", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"access_token":"oauth-access","token_type":"Bearer","expires_in":3600}`))
+	})
 	g.srv = httptest.NewTLSServer(mux)
 	t.Cleanup(g.srv.Close)
 	orig := jiraScopedTestOptions
-	jiraScopedTestOptions = []jira.Option{jira.WithHTTPClient(g.srv.Client())}
+	jiraScopedTestOptions = []jira.Option{jira.WithHTTPClient(g.srv.Client()), jira.WithOAuthTokenURL(g.srv.URL + "/oauth/token")}
 	t.Cleanup(func() { jiraScopedTestOptions = orig })
 	return g
 }
@@ -279,16 +340,31 @@ func TestResolveIssueProject(t *testing.T) {
 }
 
 func TestCheckJiraTargetProject(t *testing.T) {
-	settings := &config.JiraTrackingConfig{
-		Project:        "PROJ",
-		AllowedTargets: config.JiraAllowedTargets{Projects: []string{"OPS"}},
+	settings := config.ResolvedConnection{
+		Name: "jira", Kind: "jira", Origin: config.EntryTranslated,
+		AllowedTargets: config.ConnectionAllowedTargets{Projects: []string{"OPS"}},
 	}
-	assert.NoError(t, checkJiraTargetProject(settings, "PROJ"))
-	assert.NoError(t, checkJiraTargetProject(settings, "proj"), "project keys are case-insensitive")
 	assert.NoError(t, checkJiraTargetProject(settings, "OPS"))
+	assert.NoError(t, checkJiraTargetProject(settings, "ops"), "project keys are case-insensitive")
 
 	err := checkJiraTargetProject(settings, "SEC")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), `Jira project "SEC" is not allowed`)
 	assert.Contains(t, err.Error(), "tracker.jira.allowed_targets.projects")
+}
+
+func TestNewConfiguredTrackerClient_JiraOAuthClientCredentials(t *testing.T) {
+	g := newJiraGatewayServer(t)
+	t.Setenv(jira.TokenEnvVar, "")
+	t.Setenv(jira.EmailEnvVar, "")
+	t.Setenv(jira.ClientIDEnvVar, "oauth-client-id")
+	t.Setenv(jira.ClientSecretEnvVar, "oauth-client-secret")
+	t.Setenv("GITHUB_ACTIONS", "")
+
+	tc, err := newConfiguredTrackerClient(trackerJira, "", "", parseTestConfig(t, g.config()))
+	require.NoError(t, err)
+	_, err = tc.GetIssue(context.Background(), "PROJ", 7)
+	require.NoError(t, err)
+	require.Len(t, g.auth, 1)
+	assert.Equal(t, "Bearer oauth-access", g.auth[0])
 }
